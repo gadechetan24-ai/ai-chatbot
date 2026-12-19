@@ -8,11 +8,26 @@
     rememberKey: "gemini_chat_remember_key",
   };
 
-  const DEFAULT_MODEL = "gemini-2.5-flash";
+  const DEFAULT_MODEL = "gemini-flash-latest";
   const DEFAULT_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
+    "gemini-flash-latest",
+    "gemini-pro-latest",
+    "gemini-flash-lite-latest",
+  ];
+  const EXCLUDED_MODEL_PARTS = [
+    "embedding",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "whisper",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "aqa",
+    "bisheng",
+    "learnlm",
+    "image",
   ];
   const API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -82,6 +97,10 @@
 
     ensureModelOption(state.model);
     updateStatusUI();
+
+    if (state.apiKey) {
+      syncModelsSilently(state.apiKey);
+    }
   }
 
   function saveSettings() {
@@ -154,6 +173,92 @@
     el.promptInput.focus();
   }
 
+  function populateModelSelect(models, preferredModel) {
+    el.modelSelect.innerHTML = "";
+    for (const id of models) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id === DEFAULT_MODEL ? `${id} (Recommended)` : id;
+      el.modelSelect.appendChild(opt);
+    }
+    const chosen = models.includes(preferredModel) ? preferredModel : models[0];
+    el.modelSelect.value = chosen;
+    return chosen;
+  }
+
+  function pickFallbackModel(models, excludeModel) {
+    const candidates = models.filter((id) => id !== excludeModel);
+    if (!candidates.length) return null;
+    return (
+      candidates.find((id) => id === DEFAULT_MODEL) ||
+      candidates.find((id) => id.includes("flash") && !id.includes("preview") && !id.includes("lite")) ||
+      candidates.find((id) => id.includes("flash") && !id.includes("preview")) ||
+      candidates.find((id) => !id.includes("preview")) ||
+      candidates[0]
+    );
+  }
+
+  async function fetchAvailableModels(key) {
+    const res = await fetch(`${API_BASE}/models?key=${encodeURIComponent(key)}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error?.message || `HTTP ${res.status}`);
+    }
+
+    const models = (data.models || [])
+      .filter((m) => {
+        if (
+          !Array.isArray(m.supportedGenerationMethods) ||
+          !m.supportedGenerationMethods.includes("generateContent") ||
+          typeof m.name !== "string"
+        ) {
+          return false;
+        }
+        const id = m.name.replace(/^models\//, "").toLowerCase();
+        if (!id.includes("gemini")) return false;
+        return !EXCLUDED_MODEL_PARTS.some((part) => id.includes(part));
+      })
+      .map((m) => m.name.replace(/^models\//, ""));
+
+    if (!models.length) {
+      throw new Error("No Gemini text models returned for this key.");
+    }
+
+    models.sort((a, b) => {
+      if (a === DEFAULT_MODEL) return -1;
+      if (b === DEFAULT_MODEL) return 1;
+      const aLatest = a.endsWith("-latest") ? 0 : 1;
+      const bLatest = b.endsWith("-latest") ? 0 : 1;
+      if (aLatest !== bLatest) return aLatest - bLatest;
+      const aPreview = a.includes("preview") ? 1 : 0;
+      const bPreview = b.includes("preview") ? 1 : 0;
+      if (aPreview !== bPreview) return aPreview - bPreview;
+      const aFlash = a.includes("flash") ? 0 : 1;
+      const bFlash = b.includes("flash") ? 0 : 1;
+      if (aFlash !== bFlash) return aFlash - bFlash;
+      return b.localeCompare(a);
+    });
+
+    return models;
+  }
+
+  async function syncModelsSilently(key) {
+    try {
+      const models = await fetchAvailableModels(key);
+      const nextModel = models.includes(state.model)
+        ? state.model
+        : pickFallbackModel(models, "");
+      populateModelSelect(models, nextModel);
+      if (nextModel && nextModel !== state.model) {
+        state.model = nextModel;
+        localStorage.setItem(STORAGE_KEYS.model, state.model);
+        updateStatusUI();
+      }
+    } catch {
+      // Silent background sync; errors will surface on explicit refresh or chat send
+    }
+  }
+
   async function refreshAvailableModels() {
     const key = el.apiKeyInput.value.trim() || state.apiKey.trim();
     if (!key) {
@@ -165,49 +270,9 @@
     el.modelStatus.textContent = "Fetching models from Google Gemini...";
 
     try {
-      const res = await fetch(
-        `${API_BASE}/models?key=${encodeURIComponent(key)}`
-      );
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error?.message || `HTTP ${res.status}`);
-      }
-
-      const models = (data.models || [])
-        .filter(
-          (m) =>
-            Array.isArray(m.supportedGenerationMethods) &&
-            m.supportedGenerationMethods.includes("generateContent") &&
-            typeof m.name === "string" &&
-            m.name.includes("gemini")
-        )
-        .map((m) => m.name.replace(/^models\//, ""));
-
-      if (!models.length) {
-        throw new Error("No Gemini text models returned for this key.");
-      }
-
-      // Put recommended/flash models near the top
-      models.sort((a, b) => {
-        if (a === DEFAULT_MODEL) return -1;
-        if (b === DEFAULT_MODEL) return 1;
-        const aFlash = a.includes("flash") ? 0 : 1;
-        const bFlash = b.includes("flash") ? 0 : 1;
-        if (aFlash !== bFlash) return aFlash - bFlash;
-        return b.localeCompare(a);
-      });
-
-      const current = el.modelSelect.value;
-      el.modelSelect.innerHTML = "";
-      for (const id of models) {
-        const opt = document.createElement("option");
-        opt.value = id;
-        opt.textContent = id === DEFAULT_MODEL ? `${id} (Recommended)` : id;
-        el.modelSelect.appendChild(opt);
-      }
-
-      el.modelSelect.value = models.includes(current) ? current : models[0];
-      el.modelStatus.textContent = `Loaded ${models.length} available models.`;
+      const models = await fetchAvailableModels(key);
+      const chosen = populateModelSelect(models, el.modelSelect.value);
+      el.modelStatus.textContent = `Loaded ${models.length} available models. Selected: ${chosen}`;
     } catch (err) {
       el.modelStatus.textContent = `Could not load models: ${err.message}`;
     } finally {
@@ -556,16 +621,36 @@
     let fullText = "";
 
     try {
-      const url = `${API_BASE}/models/${encodeURIComponent(
-        state.model
-      )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(state.apiKey)}`;
+      const sendStreamRequest = (modelId) => {
+        const url = `${API_BASE}/models/${encodeURIComponent(
+          modelId
+        )}:streamGenerateContent?alt=sse&key=${encodeURIComponent(state.apiKey)}`;
+        return fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(buildPayload()),
+          signal: controller.signal,
+        });
+      };
 
-      const response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildPayload()),
-        signal: controller.signal,
-      });
+      let response = await sendStreamRequest(state.model);
+
+      // If the configured model was retired/unavailable (404), auto-select a supported model and retry once
+      if (response.status === 404) {
+        try {
+          const models = await fetchAvailableModels(state.apiKey);
+          const fallback = pickFallbackModel(models, state.model);
+          if (fallback) {
+            state.model = fallback;
+            populateModelSelect(models, fallback);
+            localStorage.setItem(STORAGE_KEYS.model, state.model);
+            updateStatusUI();
+            response = await sendStreamRequest(state.model);
+          }
+        } catch {
+          // Fall through to standard error reporting below
+        }
+      }
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
@@ -733,6 +818,9 @@
     state.temperature = parseFloat(el.temperatureInput.value);
     saveSettings();
     closeSettings();
+    if (state.apiKey) {
+      syncModelsSilently(state.apiKey);
+    }
   });
 
   el.chatForm.addEventListener("submit", (e) => {
